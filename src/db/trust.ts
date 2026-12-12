@@ -15,6 +15,7 @@ export interface UserTrust {
   whitelisted_by: WhitelistSource | null;
   last_message_at: number | null;
   first_private_message_id: number | null;
+  first_round_message_ids: string | null;
   created_at: number;
 }
 
@@ -33,31 +34,20 @@ export async function getUserTrust(
   return result || null;
 }
 
-/**
- * 记录首次私聊消息。并发消息和 Telegram 重试都使用同一个已保存的消息 ID。
- */
-export async function getTrustForMessage(
-  db: DBClient,
-  userId: string,
-  username: string | undefined,
-  privateMessageId: number | null
+/** 新用户的首次私聊 ID 在整轮处理完成后写入。 */
+export async function getOrCreateUserTrust(
+  db: DBClient, userId: string, username?: string
 ): Promise<UserTrust> {
   const existing = await getUserTrust(db, userId);
-  if (existing && (privateMessageId === null || existing.first_private_message_id !== null)) {
-    return existing;
-  }
+  if (existing) return existing;
 
   const now = Date.now();
-  const user = await db
-    .prepare(
-      `INSERT INTO user_trust (user_id, username, trust_status, created_at, last_message_at, first_private_message_id)
-       VALUES (?, ?, 'new', ?, ?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET first_private_message_id =
-         COALESCE(user_trust.first_private_message_id, excluded.first_private_message_id)
-       RETURNING *`
-    )
-    .bind(userId, username || null, now, now, privateMessageId)
-    .first<UserTrust>();
+  const inserted = await db.prepare(`
+    INSERT INTO user_trust (user_id, username, trust_status, created_at, last_message_at, first_private_message_id)
+    VALUES (?, ?, 'new', ?, ?, NULL)
+    ON CONFLICT(user_id) DO NOTHING RETURNING *
+  `).bind(userId, username || null, now, now).first<UserTrust>();
+  const user = inserted ?? await getUserTrust(db, userId);
   if (!user) throw new Error('Failed to load trust information for message');
   return user;
 }
@@ -216,4 +206,28 @@ export async function updateLastMessageTime(
     .prepare('UPDATE user_trust SET last_message_at = ? WHERE user_id = ?')
     .bind(Date.now(), userId)
     .run();
+}
+
+export function wasInFirstRound(user: UserTrust, messageId: number): boolean {
+  return user.first_round_message_ids !== null
+    && (JSON.parse(user.first_round_message_ids) as number[]).includes(messageId);
+}
+
+// Save the receipt and count the verdict in the same write, including on retries.
+export async function completeFirstRound(
+  db: DBClient, userId: string, ids: number[], verdict: string
+): Promise<boolean> {
+  const spam = verdict.startsWith('SPAM');
+  const clean = !spam && verdict !== 'UNCHECKED';
+  const result = await db.prepare(`
+    UPDATE user_trust
+    SET first_private_message_id = ?, first_round_message_ids = ?, last_message_at = ?,
+        consecutive_clean_count = CASE WHEN ? THEN 0 ELSE consecutive_clean_count + ? END,
+        total_spam_count = total_spam_count + ?,
+        trust_status = CASE WHEN ? THEN 'monitoring' ELSE trust_status END
+    WHERE user_id = ? AND first_private_message_id IS NULL
+    RETURNING user_id
+  `).bind(ids[0], JSON.stringify(ids), Date.now(), Number(spam), Number(clean),
+    Number(spam), Number(spam), userId).first();
+  return result !== null;
 }

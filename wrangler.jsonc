@@ -15,6 +15,12 @@
   //     "bucket_name": "my-bucket"
   //   }
   // ],
+  "durable_objects": {
+    "bindings": [{ "name": "FIRST_CONTACTS", "class_name": "FirstContactObject" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["FirstContactObject"] }
+  ],
   "d1_databases": [
     {
       "binding": "DB",

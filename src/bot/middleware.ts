@@ -2,12 +2,13 @@ import { Context, NextFunction } from "grammy"; // 导入 NextFunction 类型
 import { Env } from '@/env';
 import { detectSpam } from '@/llm/client';
 import {
-  getTrustForMessage,
+  getOrCreateUserTrust,
   incrementCleanCount,
   recordSpam,
-  checkAndPromoteToWhitelist,
+  wasInFirstRound,
 } from '@/db/trust';
-import { WHITELIST_CONFIG } from '@/config';
+import type { CollectFirstContact } from '@/bot/first-contact';
+import { notifyIfPromoted, sendSpamReport } from '@/bot/moderation';
 import { getOrCreateSpamTopic, unpinTopicStarterMessage } from '@/bot/forum';
 
 // 私聊中的用户内容计作首次联系，置顶通知等服务消息跳过。
@@ -36,7 +37,7 @@ function firstContactSpamReason(ctx: Context): string | undefined {
   }
 }
 
-export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: NextFunction) => {
+export const messageFilterMiddleware = (env: Env, collect: CollectFirstContact) => async (ctx: Context, next: NextFunction) => {
   const message = ctx.message;
   const isPrivate = message?.chat.type === 'private';
   const isCommand = message?.text?.startsWith('/');
@@ -71,32 +72,32 @@ export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: 
   const senderId = senderUser.id;
   const chatId = ctx.chat?.id;
 
-  try {
-    const trustInfo = await getTrustForMessage(
-      env.DB, String(senderId), senderUser.username, isPrivate ? message.message_id : null
-    );
+  const sender = { userId: senderId, name: senderName, username: senderUser.username };
+  // 持久化首轮后再确认 webhook。写入失败时让 Telegram 重试。
+  let trustInfo = await getOrCreateUserTrust(env.DB, String(senderId), senderUser.username);
+  if (isPrivate && wasInFirstRound(trustInfo, message.message_id)) return;
+  if (isPrivate && trustInfo.first_private_message_id === null) {
+    const handled = await collect({ ...sender, message: {
+      id: message.message_id,
+      text: message.text ?? message.caption ?? '',
+      rule: firstContactSpamReason(ctx),
+    } });
+    if (handled) return;
+    // 此消息在截止时间之后到达，首轮可能刚刚更新了白名单。
+    trustInfo = await getOrCreateUserTrust(env.DB, String(senderId), senderUser.username);
+  }
 
-    // 如果是白名单用户，直接放行
-    if (trustInfo.trust_status === 'trusted') {
+  try {
+    if (trustInfo.trust_status === 'trusted' || !message.text || isCommand) {
       await next();
       return;
     }
 
-    const ruleReason = isPrivate && trustInfo.first_private_message_id === message.message_id
-      ? firstContactSpamReason(ctx)
-      : undefined;
     let judgment: string;
-    if (ruleReason) {
-      judgment = `SPAM: ${ruleReason}`;
-    } else if (message.text && !isCommand) {
-      try {
-        judgment = await detectSpam(env, senderName, message.text);
-      } catch (error) {
-        console.error('Spam detection failed:', { senderId, chatId }, error);
-        await next();
-        return;
-      }
-    } else {
+    try {
+      judgment = await detectSpam(env, senderName, message.text);
+    } catch (error) {
+      console.error('Spam detection failed:', { senderId, chatId }, error);
       await next();
       return;
     }
@@ -124,32 +125,8 @@ export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: 
           await unpinTopicStarterMessage(ctx.api, env.ADMIN_GID, forwardedMessage.message_id);
         }
 
-        // 获取当前时间并格式化为 UTC+8 (yyyy-MM-dd HH:mm:ss)
-        const now = new Date();
-        const utcPlus8Ms = now.getTime() + 8 * 60 * 60 * 1000;
-        const utcPlus8Date = new Date(utcPlus8Ms);
-
-        const year = utcPlus8Date.getUTCFullYear();
-        const month = String(utcPlus8Date.getUTCMonth() + 1).padStart(2, '0');
-        const day = String(utcPlus8Date.getUTCDate()).padStart(2, '0');
-        const hours = String(utcPlus8Date.getUTCHours()).padStart(2, '0');
-        const minutes = String(utcPlus8Date.getUTCMinutes()).padStart(2, '0');
-        const seconds = String(utcPlus8Date.getUTCSeconds()).padStart(2, '0');
-
-        const utcPlus8Time = `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
-
-        // 回复转发的消息，发送警告信息（同一 Topic）
-        await ctx.api.sendMessage(
-          env.ADMIN_GID,
-          `🚨 垃圾信息警告\n\n` +
-          `发送者: ${senderName}${senderUser.username ? ` (@${senderUser.username})` : ''} (ID: ${senderId})\n` +
-          `${ruleReason ? '规则判定' : 'AI 判定'}: ${judgment}\n` +
-          `时间: ${utcPlus8Time}`,
-          {
-            reply_to_message_id: forwardedMessage.message_id,
-            ...(spamTopic ? { message_thread_id: spamTopic.topicId } : {})
-          }
-        );
+        await sendSpamReport(ctx.api, env.ADMIN_GID, sender, judgment, false,
+          forwardedMessage.message_id, spamTopic?.topicId);
       }
 
       // 警告发送者
@@ -169,16 +146,7 @@ export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: 
     // 消息通过 AI 检测，增加连续通过次数
     await incrementCleanCount(env.DB, senderId.toString());
 
-    // 检查是否达到自动加白条件
-    const wasPromoted = await checkAndPromoteToWhitelist(env.DB, senderId.toString());
-
-    // 如果用户被自动加白，可选通知管理员
-    if (wasPromoted && WHITELIST_CONFIG.NOTIFY_ADMIN_ON_AUTO_WHITELIST && env.ADMIN_UID) {
-      await ctx.api.sendMessage(
-        env.ADMIN_UID,
-        `✅ 用户 ${senderName}${senderUser.username ? ` (@${senderUser.username})` : ''} 已自动加入白名单（连续通过 ${WHITELIST_CONFIG.REQUIRED_CLEAN_COUNT} 次检测）`
-      );
-    }
+    await notifyIfPromoted(ctx.api, env, sender);
 
     // 消息通过过滤，继续处理
     await next();

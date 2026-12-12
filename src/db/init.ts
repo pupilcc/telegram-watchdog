@@ -26,18 +26,22 @@ export async function initDatabase(env: Env): Promise<void> {
       whitelisted_by TEXT,
       last_message_at INTEGER,
       first_private_message_id INTEGER DEFAULT 0,
+      first_round_message_ids TEXT,
       created_at INTEGER NOT NULL
     )
   `).run();
 
-  // 旧记录按已有联系人处理。新记录用 NULL 表示只在群里见过该用户。
+  // 旧记录按已有联系人处理。NULL 表示还没有完成首次私聊。
   const columns = await env.DB.prepare('PRAGMA table_info(user_trust)').all<{ name: string }>();
-  if (!columns.results.some(column => column.name === 'first_private_message_id')) {
+  for (const [name, type] of [
+    ['first_private_message_id', 'INTEGER DEFAULT 0'],
+    ['first_round_message_ids', 'TEXT'],
+  ]) {
+    if (columns.results.some(column => column.name === name)) continue;
     try {
-      await env.DB.prepare('ALTER TABLE user_trust ADD COLUMN first_private_message_id INTEGER DEFAULT 0').run();
+      await env.DB.prepare(`ALTER TABLE user_trust ADD COLUMN ${name} ${type}`).run();
     } catch (error) {
-      // 另一个并发初始化的请求可能已经添加了该列。
-      if (!String(error).includes('duplicate column name: first_private_message_id')) throw error;
+      if (!String(error).includes(`duplicate column name: ${name}`)) throw error;
     }
   }
 

@@ -1,12 +1,13 @@
 import 'dotenv/config';
 import { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
-import { webhookCallback } from 'grammy';
+import { Api, webhookCallback } from 'grammy';
 import { serve } from '@hono/node-server';
 import type { Env } from '@/env';
 import { initDatabase } from '@/db/init';
 import { createSqliteClient } from '@/db/sqlite-adapter';
 import { setupBot, WEBHOOK_PATH } from '@/app';
+import { nodeFirstContacts } from '@/node-first-contacts';
 
 function requireEnv(key: string): string {
   const value = process.env[key];
@@ -49,7 +50,8 @@ async function main(): Promise<void> {
 
   await initDatabase(env);
 
-  const bot = setupBot(env);
+  const contacts = nodeFirstContacts(sqlite, env, new Api(env.BOT_TOKEN));
+  const bot = setupBot(env, input => contacts.collect(input));
   await bot.init();
   await bot.api.setWebhook(env.DOMAIN + WEBHOOK_PATH, {
     secret_token: env.BOT_SECRET,
