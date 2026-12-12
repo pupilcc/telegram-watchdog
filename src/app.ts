@@ -16,8 +16,8 @@ export const WEBHOOK_PATH = '/webhook';
 export function setupBot(env: Env): Bot {
   const bot = new Bot(env.BOT_TOKEN);
 
-  registerAdminCommands(bot, env);
   bot.use(messageFilterMiddleware(env));
+  registerAdminCommands(bot, env);
   bot.on('message', messageHandler(env));
 
   return bot;

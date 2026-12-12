@@ -2,8 +2,7 @@ import { Context, NextFunction } from "grammy"; // 导入 NextFunction 类型
 import { Env } from '@/env';
 import { detectSpam } from '@/llm/client';
 import {
-  getUserTrust,
-  createUserTrust,
+  getTrustForMessage,
   incrementCleanCount,
   recordSpam,
   checkAndPromoteToWhitelist,
@@ -11,15 +10,43 @@ import {
 import { WHITELIST_CONFIG } from '@/config';
 import { getOrCreateSpamTopic, unpinTopicStarterMessage } from '@/bot/forum';
 
+// 私聊中的用户内容计作首次联系，置顶通知等服务消息跳过。
+const hasContactContent = Context.has.filterQuery([
+  'message:text', 'message:caption', 'message:forward_origin', 'message:file', 'message:story',
+  'message:contact', 'message:dice', 'message:game', 'message:poll', 'message:location',
+  'message:venue', 'message:paid_media', 'message:checklist',
+]);
+
+function firstContactSpamReason(ctx: Context): string | undefined {
+  if (ctx.message?.forward_origin || ctx.message?.story) return '首次联系时转发消息';
+
+  const username = ctx.from?.username?.toLowerCase();
+  for (const entity of ctx.entities(['mention', 'text_mention'])) {
+    const isOther = entity.type === 'text_mention'
+      ? entity.user.id !== ctx.from?.id
+      : entity.text.slice(1).toLowerCase() !== username;
+    if (isOther) return '首次联系时提及其他帐号';
+  }
+
+  // 格式化文本中的 @用户名 可能没有 mention 实体，同时排除邮箱中的 @。
+  const content = ctx.message?.text ?? ctx.message?.caption ?? '';
+  const handles = content.matchAll(/(?<![a-z0-9_@.+%-])@([a-z][a-z0-9_]{3,31})(?![a-z0-9_])/gi);
+  for (const [, handle] of handles) {
+    if (handle.toLowerCase() !== username) return '首次联系时提及其他帐号';
+  }
+}
 
 export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: NextFunction) => {
-  // 只处理普通消息，忽略命令
-  if (!ctx.message?.text || ctx.message.text.startsWith('/')) {
+  const message = ctx.message;
+  const isPrivate = message?.chat.type === 'private';
+  const isCommand = message?.text?.startsWith('/');
+  const hasContent = isPrivate ? hasContactContent(ctx) : !!message?.text;
+  const isPrivateForward = isPrivate && !!message.forward_origin;
+  if (!message || !hasContent || (isCommand && !isPrivateForward)) {
     await next();
     return;
   }
 
-  const messageText = ctx.message.text;
   const senderUser = ctx.from;
 
   if (!senderUser) {
@@ -45,24 +72,9 @@ export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: 
   const chatId = ctx.chat?.id;
 
   try {
-    // 查询用户信任状态
-    let trustInfo = await getUserTrust(env.DB, senderId.toString());
-
-    // 如果是首次发消息的用户，创建记录
-    if (!trustInfo) {
-      await createUserTrust(env.DB, senderId.toString(), senderUser.username);
-      trustInfo = {
-        user_id: senderId.toString(),
-        username: senderUser.username || null,
-        trust_status: 'new',
-        consecutive_clean_count: 0,
-        total_spam_count: 0,
-        whitelisted_at: null,
-        whitelisted_by: null,
-        last_message_at: Date.now(),
-        created_at: Date.now(),
-      };
-    }
+    const trustInfo = await getTrustForMessage(
+      env.DB, String(senderId), senderUser.username, isPrivate ? message.message_id : null
+    );
 
     // 如果是白名单用户，直接放行
     if (trustInfo.trust_status === 'trusted') {
@@ -70,13 +82,21 @@ export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: 
       return;
     }
 
-    // 非白名单用户需要进行 AI 检测
-    // 调用 AI API 判断是否为垃圾信息
+    const ruleReason = isPrivate && trustInfo.first_private_message_id === message.message_id
+      ? firstContactSpamReason(ctx)
+      : undefined;
     let judgment: string;
-    try {
-      judgment = await detectSpam(env, senderName, messageText);
-    } catch (error) {
-      console.error('Spam detection failed:', { senderId, chatId }, error);
+    if (ruleReason) {
+      judgment = `SPAM: ${ruleReason}`;
+    } else if (message.text && !isCommand) {
+      try {
+        judgment = await detectSpam(env, senderName, message.text);
+      } catch (error) {
+        console.error('Spam detection failed:', { senderId, chatId }, error);
+        await next();
+        return;
+      }
+    } else {
       await next();
       return;
     }
@@ -95,7 +115,7 @@ export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: 
         const forwardedMessage = await ctx.api.forwardMessage(
           env.ADMIN_GID,
           chatId,
-          ctx.message.message_id,
+          message.message_id,
           spamTopic ? { message_thread_id: spamTopic.topicId } : undefined
         );
 
@@ -123,7 +143,7 @@ export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: 
           env.ADMIN_GID,
           `🚨 垃圾信息警告\n\n` +
           `发送者: ${senderName}${senderUser.username ? ` (@${senderUser.username})` : ''} (ID: ${senderId})\n` +
-          `AI 判定: ${judgment}\n` +
+          `${ruleReason ? '规则判定' : 'AI 判定'}: ${judgment}\n` +
           `时间: ${utcPlus8Time}`,
           {
             reply_to_message_id: forwardedMessage.message_id,
@@ -140,7 +160,7 @@ export const messageFilterMiddleware = (env: Env) => async (ctx: Context, next: 
       });
       await ctx.reply(
         "您的消息因包含垃圾信息已被过滤。如有疑问，请联系管理员。",
-        { reply_to_message_id: ctx.message.message_id }
+        { reply_to_message_id: message.message_id }
       );
 
       return; // 阻止消息传递到后续处理函数

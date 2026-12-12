@@ -25,9 +25,21 @@ export async function initDatabase(env: Env): Promise<void> {
       whitelisted_at INTEGER,
       whitelisted_by TEXT,
       last_message_at INTEGER,
+      first_private_message_id INTEGER DEFAULT 0,
       created_at INTEGER NOT NULL
     )
   `).run();
+
+  // 旧记录按已有联系人处理。新记录用 NULL 表示只在群里见过该用户。
+  const columns = await env.DB.prepare('PRAGMA table_info(user_trust)').all<{ name: string }>();
+  if (!columns.results.some(column => column.name === 'first_private_message_id')) {
+    try {
+      await env.DB.prepare('ALTER TABLE user_trust ADD COLUMN first_private_message_id INTEGER DEFAULT 0').run();
+    } catch (error) {
+      // 另一个并发初始化的请求可能已经添加了该列。
+      if (!String(error).includes('duplicate column name: first_private_message_id')) throw error;
+    }
+  }
 
   // 创建信任状态索引
   await env.DB.prepare(`

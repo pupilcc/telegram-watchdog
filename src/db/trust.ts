@@ -14,6 +14,7 @@ export interface UserTrust {
   whitelisted_at: number | null;
   whitelisted_by: WhitelistSource | null;
   last_message_at: number | null;
+  first_private_message_id: number | null;
   created_at: number;
 }
 
@@ -33,20 +34,32 @@ export async function getUserTrust(
 }
 
 /**
- * Create a new user trust record
+ * 记录首次私聊消息。并发消息和 Telegram 重试都使用同一个已保存的消息 ID。
  */
-export async function createUserTrust(
+export async function getTrustForMessage(
   db: DBClient,
   userId: string,
-  username?: string
-): Promise<void> {
-  await db
+  username: string | undefined,
+  privateMessageId: number | null
+): Promise<UserTrust> {
+  const existing = await getUserTrust(db, userId);
+  if (existing && (privateMessageId === null || existing.first_private_message_id !== null)) {
+    return existing;
+  }
+
+  const now = Date.now();
+  const user = await db
     .prepare(
-      `INSERT INTO user_trust (user_id, username, trust_status, consecutive_clean_count, total_spam_count, created_at, last_message_at)
-       VALUES (?, ?, 'new', 0, 0, ?, ?)`
+      `INSERT INTO user_trust (user_id, username, trust_status, created_at, last_message_at, first_private_message_id)
+       VALUES (?, ?, 'new', ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET first_private_message_id =
+         COALESCE(user_trust.first_private_message_id, excluded.first_private_message_id)
+       RETURNING *`
     )
-    .bind(userId, username || null, Date.now(), Date.now())
-    .run();
+    .bind(userId, username || null, now, now, privateMessageId)
+    .first<UserTrust>();
+  if (!user) throw new Error('Failed to load trust information for message');
+  return user;
 }
 
 /**
