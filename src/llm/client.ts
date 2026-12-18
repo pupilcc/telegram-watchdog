@@ -79,7 +79,7 @@ export async function detectSpam(
       timeout: 5000,
       retry: { maxRetries: 0 }
     }).systemOne({
-      model: 'jev-latest',
+      model: env.JEV_MODEL?.trim() || 'jev-1.16.0',
       state: { senderName, messageText },
       questions: {
         spam: noul(

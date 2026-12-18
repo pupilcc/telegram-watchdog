@@ -40,6 +40,7 @@ function buildEnv(): { env: Env; sqlite: DatabaseSync } {
       LLM_MODEL: process.env.LLM_MODEL ?? 'gpt-3.5-turbo',
       LLM_KEY: spamProvider === 'llm' ? requireEnv('LLM_KEY') : '',
       JEV_KEY: spamProvider === 'jev' ? requireEnv('JEV_KEY') : undefined,
+      JEV_MODEL: process.env.JEV_MODEL,
       DB: createSqliteClient(sqlite),
     },
   };

@@ -14,5 +14,6 @@ export type Env = {
   LLM_MODEL: string;
   LLM_KEY: string;
   JEV_KEY?: string;
+  JEV_MODEL?: string;
   DB: DBClient;
 };

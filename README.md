@@ -99,7 +99,8 @@ Telegram Watchdog 是一个功能强大的 Telegram 机器人，主要用于：
 | `LLM_API` | 仅 `llm` | LLM API Base URL | `https://api.openai.com/v1` |
 | `LLM_MODEL` | ❌ | LLM 模型名称，默认 `gpt-3.5-turbo` | `gpt-3.5-turbo` |
 | `LLM_KEY` | 仅 `llm` | LLM API Key | `sk-...` |
-| `JEV_KEY` | 仅 `jev` | TypeSafe API Key；Jev 使用 `jev-latest` | TypeSafe API Key |
+| `JEV_KEY` | 仅 `jev` | TypeSafe API Key | TypeSafe API Key |
+| `JEV_MODEL` | ❌ | Jev 模型 ID，未设置或留空时使用 `jev-1.16.0` | `jev-1.16.0` |
 | `PORT` | ❌（仅 Docker） | 容器监听端口，默认 `3000` | `3000` |
 | `DB_PATH` | ❌（仅 Docker） | SQLite 文件路径，默认 `/data/watchdog.db` | `/data/watchdog.db` |
 
@@ -607,7 +608,7 @@ Bot 自动识别 Topic 对应的用户
 
 ### 垃圾信息检测不工作
 
-1. 检查所选服务的配置：`llm` 检查 URL、Key、Model；`jev` 检查 `JEV_KEY`
+1. 使用 `llm` 时检查 URL、Key 和 Model。使用 `jev` 时检查 `JEV_KEY` 和自定义的 `JEV_MODEL`
 2. 查看日志确认 API 调用是否成功
 3. 使用 `llm` 时可检查 API：`curl -H "Authorization: Bearer $LLM_KEY" "$LLM_API/models"`
 
